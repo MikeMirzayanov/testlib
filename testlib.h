@@ -5310,6 +5310,32 @@ __testlib_print_one<std::string>(const std::string &t) {
     std::cout << t;
 }
 
+template<typename T>
+typename __testlib_enable_if<!is_iterable<T>::value, bool>::type __testlib_prints_nothing(const T &) {
+    return false;
+}
+
+template<typename T>
+typename __testlib_enable_if<is_iterable<T>::value, bool>::type __testlib_prints_nothing(const T &_t) {
+    return _t.begin() == _t.end();
+}
+
+template<>
+bool __testlib_prints_nothing<std::string>(const std::string &) {
+    return false;
+}
+
+/* Prints t separated by a space from the previous output, skipping empty containers so no extra spaces appear. */
+template<typename T>
+void __testlib_print_next(bool &_first, const T &_t) {
+    if (__testlib_prints_nothing(_t))
+        return;
+    if (!_first)
+        std::cout << " ";
+    _first = false;
+    __testlib_print_one(_t);
+}
+
 template<typename A, typename B>
 void __println_range(A _begin, B _end) {
     bool _first = true;
@@ -5367,15 +5393,14 @@ struct __testlib_is_range<A, B, false> {
 };
 
 #if __cplusplus >= 201103L || (defined(_MSC_VER) && _MSC_VER >= 1800)
-inline void __testlib_print_line_rest() {
+inline void __testlib_print_line_rest(bool &) {
     std::cout << std::endl;
 }
 
 template<typename T, typename... Args>
-void __testlib_print_line_rest(const T &_value, const Args&... _args) {
-    std::cout << " ";
-    __testlib_print_one(_value);
-    __testlib_print_line_rest(_args...);
+void __testlib_print_line_rest(bool &_first, const T &_value, const Args&... _args) {
+    __testlib_print_next(_first, _value);
+    __testlib_print_line_rest(_first, _args...);
 }
 #endif
 
@@ -5390,34 +5415,34 @@ constexpr bool __testlib_all_const_lvalues = ((std::is_lvalue_reference<Ts>::val
 template<int&... ExplicitArgumentBarrier, typename A, typename B>
 typename __testlib_enable_if<!__testlib_is_range<A, typename std::remove_reference<B>::type>::value && !__testlib_all_const_lvalues<B>, void>::type
 println(const A &_a, B &&_b) {
-    __testlib_print_one(_a);
-    __testlib_print_line_rest(_b);
+    bool _first = true;
+    __testlib_print_line_rest(_first, _a, _b);
 }
 
 template<int&... ExplicitArgumentBarrier, typename A, typename B, typename C, typename... Args>
 typename __testlib_enable_if<!__testlib_all_const_lvalues<B, C, Args...>, void>::type
 println(const A &_a, B &&_b, C &&_c, Args&&... _args) {
-    __testlib_print_one(_a);
-    __testlib_print_line_rest(_b, _c, _args...);
+    bool _first = true;
+    __testlib_print_line_rest(_first, _a, _b, _c, _args...);
 }
 #endif
 template<typename A, typename B>
 typename __testlib_enable_if<!__testlib_is_range<A, B>::value, void>::type println(const A &_a, const B &_b) {
-    __testlib_print_one(_a);
-    __testlib_print_line_rest(_b);
+    bool _first = true;
+    __testlib_print_line_rest(_first, _a, _b);
 }
 
 template<typename A, typename B, typename C, typename... Args>
 void println(const A &_a, const B &_b, const C &_c, const Args&... _args) {
-    __testlib_print_one(_a);
-    __testlib_print_line_rest(_b, _c, _args...);
+    bool _first = true;
+    __testlib_print_line_rest(_first, _a, _b, _c, _args...);
 }
 #else
 template<typename A, typename B>
 typename __testlib_enable_if<!__testlib_is_range<A, B>::value, void>::type println(const A &a, const B &b) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
     std::cout << std::endl;
 }
 #endif
@@ -5434,9 +5459,9 @@ void println(const A *_a, const A *_b) {
 
 template<>
 void println<char>(const char *a, const char *b) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
     std::cout << std::endl;
 }
 
@@ -5449,71 +5474,56 @@ void println(const T &_x) {
 #if __cplusplus < 201103L && (!defined(_MSC_VER) || _MSC_VER < 1800)
 template<typename A, typename B, typename C>
 void println(const A &a, const B &b, const C &c) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
-    std::cout << " ";
-    __testlib_print_one(c);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
+    __testlib_print_next(first, c);
     std::cout << std::endl;
 }
 
 template<typename A, typename B, typename C, typename D>
 void println(const A &a, const B &b, const C &c, const D &d) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
-    std::cout << " ";
-    __testlib_print_one(c);
-    std::cout << " ";
-    __testlib_print_one(d);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
+    __testlib_print_next(first, c);
+    __testlib_print_next(first, d);
     std::cout << std::endl;
 }
 
 template<typename A, typename B, typename C, typename D, typename E>
 void println(const A &a, const B &b, const C &c, const D &d, const E &e) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
-    std::cout << " ";
-    __testlib_print_one(c);
-    std::cout << " ";
-    __testlib_print_one(d);
-    std::cout << " ";
-    __testlib_print_one(e);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
+    __testlib_print_next(first, c);
+    __testlib_print_next(first, d);
+    __testlib_print_next(first, e);
     std::cout << std::endl;
 }
 
 template<typename A, typename B, typename C, typename D, typename E, typename F>
 void println(const A &a, const B &b, const C &c, const D &d, const E &e, const F &f) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
-    std::cout << " ";
-    __testlib_print_one(c);
-    std::cout << " ";
-    __testlib_print_one(d);
-    std::cout << " ";
-    __testlib_print_one(e);
-    std::cout << " ";
-    __testlib_print_one(f);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
+    __testlib_print_next(first, c);
+    __testlib_print_next(first, d);
+    __testlib_print_next(first, e);
+    __testlib_print_next(first, f);
     std::cout << std::endl;
 }
 
 template<typename A, typename B, typename C, typename D, typename E, typename F, typename G>
 void println(const A &a, const B &b, const C &c, const D &d, const E &e, const F &f, const G &g) {
-    __testlib_print_one(a);
-    std::cout << " ";
-    __testlib_print_one(b);
-    std::cout << " ";
-    __testlib_print_one(c);
-    std::cout << " ";
-    __testlib_print_one(d);
-    std::cout << " ";
-    __testlib_print_one(e);
-    std::cout << " ";
-    __testlib_print_one(f);
-    std::cout << " ";
-    __testlib_print_one(g);
+    bool first = true;
+    __testlib_print_next(first, a);
+    __testlib_print_next(first, b);
+    __testlib_print_next(first, c);
+    __testlib_print_next(first, d);
+    __testlib_print_next(first, e);
+    __testlib_print_next(first, f);
+    __testlib_print_next(first, g);
     std::cout << std::endl;
 }
 #endif
