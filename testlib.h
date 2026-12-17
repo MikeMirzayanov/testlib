@@ -63,6 +63,7 @@
  */
 
 const char *latestFeatures[] = {
+        "registerGen(argc, argv, 2) selects SHAKE256 with type-independent integer draws and full 64-bit ranges",
         "Interactors and scorers no longer keep a copy of all stdin input in memory (directly constructed FileInputStreamReader objects still record history by default)",
         "InStream::unreadChar(char) puts back bytes 0x80..0xFF as data (0xFF no longer becomes EOF); EOF cannot be put back through it",
         "No shadowing warnings from testlib.h: g++ -Wshadow, clang++ -Wshadow-all, MSVC C4456-C4459",
@@ -759,8 +760,8 @@ private:
  * randoms.
  *
  * Testlib defines global variable "rnd" of random_t class.
- * Use registerGen(argc, argv, 1) to setup random_t seed be command
- * line (to use latest random generator version).
+ * Use registerGen(argc, argv, 2) for the deterministic SHAKE256 stream. Versions
+ * 0 and 1 retain the older generators. Command-line arguments determine the seed.
  *
  * Random generates uniformly distributed values if another strategy is
  * not specified explicitly.
@@ -773,7 +774,310 @@ private:
     static const unsigned long long mask;
     static const int lim;
 
+    // Version 2 uses SHAKE256 (FIPS 202). Each object owns the entire sponge,
+    // including the position in its 136-byte rate, so copies are independent.
+    uint64_t lanes[25];
+    int cursor; // -1 until seeded, otherwise a byte offset
+    static const int rate = 136;
+
+    static uint64_t rotateLeft(uint64_t word, int shift) {
+        return (word << shift) | (word >> (64 - shift)); // shifts are in 1..63
+    }
+
+    void keccakF() {
+        static const uint64_t rc[24] = {
+            0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+            0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+            0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+            0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+            0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+            0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+        };
+        static const int pi[24] = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+                                   15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
+        static const int rho[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+                                    27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
+        for (int roundIndex = 0; roundIndex < 24; ++roundIndex) {
+            uint64_t c[5];
+            for (int x = 0; x < 5; ++x)
+                c[x] = lanes[x] ^ lanes[x + 5] ^ lanes[x + 10] ^ lanes[x + 15] ^ lanes[x + 20];
+            for (int x = 0; x < 5; ++x) {
+                uint64_t d = c[(x + 4) % 5] ^ rotateLeft(c[(x + 1) % 5], 1);
+                for (int i = x; i < 25; i += 5)
+                    lanes[i] ^= d;
+            }
+            // Rho and pi visit all lanes except the fixed origin in a single cycle.
+            uint64_t prev = lanes[1];
+            for (int i = 0; i < 24; ++i) {
+                uint64_t saved = lanes[pi[i]];
+                lanes[pi[i]] = rotateLeft(prev, rho[i]);
+                prev = saved;
+            }
+            for (int i = 0; i < 25; i += 5) {
+                for (int x = 0; x < 5; ++x)
+                    c[x] = lanes[i + x];
+                for (int x = 0; x < 5; ++x)
+                    lanes[i + x] = c[x] ^ (~c[(x + 1) % 5] & c[(x + 2) % 5]);
+            }
+            lanes[0] ^= rc[roundIndex];
+        }
+    }
+
+    void absorbByte(unsigned char byteValue) {
+        lanes[cursor / 8] ^= uint64_t(byteValue) << (8 * (cursor % 8));
+        if (++cursor == rate) {
+            keccakF();
+            cursor = 0;
+        }
+    }
+
+    void absorbWord(uint64_t word) {
+        for (int i = 0; i < 8; ++i) {
+            absorbByte(static_cast<unsigned char>(word));
+            word >>= 8;
+        }
+    }
+
+    void beginSeed(unsigned char kind) {
+        std::memset(lanes, 0, sizeof(lanes));
+        cursor = 0;
+        static const char tag[] = "testlib.rnd.v2";
+        for (std::size_t i = 0; i < sizeof(tag); ++i) // include the terminating zero
+            absorbByte(tag[i]);
+        absorbByte(kind);
+    }
+
+    void endSeed() {
+        // SHAKE suffix and pad10*1. Both XORs may target the same byte.
+        lanes[cursor / 8] ^= uint64_t(0x1f) << (8 * (cursor % 8));
+        lanes[rate / 8 - 1] ^= uint64_t(1) << 63;
+        cursor = rate;
+    }
+
+    uint64_t nextWord() {
+        if (cursor < 0) {
+            if (seed <= mask)
+                __testlib_fail("random_t: setSeed required after changing generator version");
+            beginSeed('D');
+            endSeed();
+        }
+        if (cursor == rate) {
+            keccakF();
+            cursor = 0;
+        }
+        cursor += 8;
+        return lanes[cursor / 8 - 1];
+    }
+
+    // All v2 integer draws use an inclusive maximum. This represents even 2^64 choices.
+    uint64_t uniformOffset(uint64_t last) {
+        uint64_t word = nextWord();
+        if (last == ~uint64_t(0))
+            return word;
+        uint64_t n = last + 1;
+        if (word < n) {
+            // 2^64 mod n. Removing this prefix leaves an exact multiple of n.
+            uint64_t threshold = (~uint64_t(0) - last) % n;
+            while (word < threshold)
+                word = nextWord();
+        }
+        return word % n;
+    }
+
+    double unitV2() {
+        return double(nextWord() >> 11) / 9007199254740992.0;
+    }
+
+    double weightedUnit(int type) {
+        double p = unitV2();
+        if (-lim < type && type < lim) {
+            for (int i = 0; i < type; ++i)
+                p = __testlib_max(p, unitV2());
+            for (int i = 0; i > type; --i)
+                p = __testlib_min(p, unitV2());
+            return p;
+        }
+        double q = std::pow(p, 1.0 / (std::fabs(double(type)) + 1.0));
+        return type > 0 ? q : 1.0 - q;
+    }
+
+    double realV2(double from, double to, int type) {
+        const double largest = (std::numeric_limits<double>::max)();
+        if (!(from < to) || from < -largest || to > largest)
+            __testlib_fail("random_t: expected finite bounds with from < to");
+        double p = weightedUnit(type);
+        // Avoid overflowing the difference or rounding a sum past DBL_MAX.
+        // Round to double before checking the exclusive end, including on x87.
+        volatile double x;
+        if (from < 0 && to > 0)
+            x = (1.0 - p) * from + p * to;
+        else if (p <= 0.5)
+            x = from + (to - from) * p;
+        else
+            x = to - (to - from) * (1.0 - p);
+        return x >= to ? std::nextafter(to, from) : (x < from ? from : x);
+    }
+
+    uint64_t offsetV2(uint64_t last, int type) {
+        if (-lim < type && type < lim) {
+            uint64_t x = uniformOffset(last);
+            for (int i = 0; i < type; ++i)
+                x = __testlib_max(x, uniformOffset(last));
+            for (int i = 0; i > type; --i)
+                x = __testlib_min(x, uniformOffset(last));
+            return x;
+        }
+        double x = (double(last) + 1.0) * weightedUnit(type);
+        // Both the upper bound and the product can round up to 2^64.
+        return x >= 18446744073709551616.0 ? last : __testlib_min(last, uint64_t(x));
+    }
+
+    // Map signed values into unsigned order. No signed subtraction, even at LLONG_MIN.
+    template<typename T>
+    static uint64_t ordered(T _x) {
+        return uint64_t(_x) ^ (std::numeric_limits<T>::is_signed ? uint64_t(1) << 63 : 0);
+    }
+
+    template<typename T>
+    static T unorder(uint64_t _x) {
+        if (!std::numeric_limits<T>::is_signed)
+            return T(_x);
+        const uint64_t _half = uint64_t(1) << 63;
+        return _x < _half ? T(-1LL - (long long) ((_half - 1) - _x)) : T(_x - _half);
+    }
+
+    template<typename T>
+    T rangeV2(T _from, T _to, int _type = 0) {
+        if (_from > _to)
+            __testlib_fail("random_t: expected from <= to");
+        uint64_t _base = ordered(_from);
+        return unorder<T>(_base + offsetV2(ordered(_to) - _base, _type));
+    }
+
+    template<typename T>
+    T boundV2(T _n, int _type = 0) {
+        if (_n <= 0)
+            __testlib_fail("random_t: expected a positive bound");
+        return T(offsetV2(uint64_t(_n) - 1, _type));
+    }
+
+    // Sample a prefix of a Fisher-Yates permutation without materializing the range.
+    template<typename T>
+    std::vector<T> distinctV2(int _size, T _from, T _to) {
+        uint64_t _base = ordered(_from), _last = ordered(_to) - _base;
+        if (uint64_t(_size - 1) > _last)
+            __testlib_fail("random_t::distinct: range too small");
+        std::vector<T> _result;
+        std::map<uint64_t, uint64_t> _moved;
+        for (int _i = 0; _i < _size; ++_i) {
+            uint64_t _end = _last - uint64_t(_i);
+            uint64_t _index = uniformOffset(_end);
+            std::map<uint64_t, uint64_t>::iterator _it = _moved.find(_index);
+            uint64_t _offset = _it == _moved.end() ? _index : _it->second;
+            _result.push_back(unorder<T>(_base + _offset));
+            _it = _moved.find(_end);
+            if (_index != _end)
+                _moved[_index] = _it == _moved.end() ? _end : _it->second;
+            if (_it != _moved.end())
+                _moved.erase(_it);
+        }
+        return _result;
+    }
+
+    // Sorted separator positions minus their ranks give cumulative part sizes.
+    // With nearly 2^64 stars the virtual positions can need a 65th bit.
+    template<typename T>
+    void partitionBars(std::vector<T> &_parts, uint64_t _base, uint64_t _stars) {
+        int _bars = int(_parts.size()) - 1;
+        std::vector<uint64_t> _cuts;
+        if (_stars <= ~uint64_t(0) - uint64_t(_bars - 1)) {
+            _cuts = distinctV2(_bars, uint64_t(0), _stars + uint64_t(_bars - 1));
+            std::sort(_cuts.begin(), _cuts.end());
+            for (int _i = 0; _i < _bars; ++_i)
+                _cuts[_i] -= uint64_t(_i);
+        } else {
+            typedef std::pair<bool, uint64_t> Position;
+            uint64_t _extra = uint64_t(_bars - 1) - (~uint64_t(0) - _stars);
+            std::set<Position> _chosen;
+            while (int(_chosen.size()) < _bars) {
+                bool _high = uniformOffset(1) != 0;
+                uint64_t _low = nextWord();
+                if (!_high || _low < _extra)
+                    _chosen.insert(Position(_high, _low));
+            }
+            for (std::set<Position>::const_iterator _it = _chosen.begin(); _it != _chosen.end(); ++_it) {
+                uint64_t _rank = _cuts.size();
+                // For a high position, 2^64 + low - rank <= stars, so low < rank.
+                _cuts.push_back(_it->first ? ~uint64_t(0) - (_rank - _it->second - 1) : _it->second - _rank);
+            }
+        }
+        _cuts.push_back(_stars);
+        uint64_t _prev = 0;
+        for (std::size_t _i = 0; _i < _cuts.size(); ++_i) {
+            _parts[_i] = unorder<T>(_base + (_cuts[_i] - _prev));
+            _prev = _cuts[_i];
+        }
+    }
+
+    template<typename T>
+    std::vector<T> partitionV2(int _size, T _sum, T _min) {
+        if (_size == 0)
+            return std::vector<T>();
+        // Compute floor(sum / size) and a nonnegative remainder before any products.
+        uint64_t _n = uint64_t(_size), _rem;
+        T _mean;
+        if (std::numeric_limits<T>::is_signed && _sum < T(0)) {
+            long long _q = (long long) _sum / _size, _r = (long long) _sum % _size;
+            _mean = T(_q - (_r != 0));
+            _rem = uint64_t(_r < 0 ? _r + _size : 0);
+        } else {
+            _mean = T(uint64_t(_sum) / _n);
+            _rem = uint64_t(_sum) % _n;
+        }
+        if (_mean < _min)
+            __testlib_fail("random_t::partition: min_part * size > sum");
+        if (_size == 1)
+            return std::vector<T>(1, _sum);
+
+        uint64_t _base = ordered(_min), _capacity = ordered((std::numeric_limits<T>::max)()) - _base;
+        uint64_t _delta = ordered(_mean) - _base;
+        std::vector<T> _parts(_size);
+        if (_rem <= _capacity && _delta <= (_capacity - _rem) / _n) {
+            partitionBars(_parts, _base, _delta * _n + _rem);
+        } else {
+            // With a negative minimum some unrestricted compositions do not fit T.
+            // Start balanced and redistribute between pairs, preserving the exact sum.
+            for (int _i = 0; _i < _size; ++_i)
+                _parts[_i] = unorder<T>(ordered(_mean) + (uint64_t(_i) < _rem));
+            for (int _i = 1; _i < _size; ++_i) {
+                uint64_t _a = ordered(_parts[_i - 1]) - _base, _b = ordered(_parts[_i]) - _base;
+                uint64_t _shift = __testlib_min(_a, _capacity - _b);
+                _a -= _shift;
+                _b += _shift;
+                _shift = uniformOffset(__testlib_min(_b, _capacity - _a));
+                _parts[_i - 1] = unorder<T>(_base + (_a + _shift));
+                _parts[_i] = unorder<T>(_base + (_b - _shift));
+            }
+            for (int _i = 1; _i < _size; ++_i)
+                std::swap(_parts[_i], _parts[next(_i + 1)]);
+        }
+        return _parts;
+    }
+
+    template<typename T>
+    static void checkLast(T _first, uint64_t _offset, std::true_type) {
+        if (_offset > ordered((std::numeric_limits<T>::max)()) - ordered(_first))
+            __testlib_fail("random_t::perm: last value out of range");
+    }
+
+    template<typename T>
+    static void checkLast(const T &, uint64_t, std::false_type) {
+        // Preserve incrementable user-defined element types.
+    }
+
     long long nextBits(int bits) {
+        if (cursor >= 0)
+            __testlib_fail("random_t: setSeed required after changing generator version");
         if (bits <= 48) {
             seed = (seed * multiplier + addend) & mask;
             return (long long) (seed >> (48 - bits));
@@ -795,13 +1099,24 @@ public:
 
     /* New random_t with fixed seed. */
     random_t()
-            : seed(3905348978240129619LL) {
+            : seed(3905348978240129619LL), lanes(), cursor(-1) {
     }
 
     /* Sets seed by command line. */
     void setSeed(int argc, char *argv[]) {
-        random_t p;
-
+        if (version == 2) {
+            beginSeed('A');
+            absorbWord(argc > 1 ? uint64_t(argc - 1) : 0);
+            for (int i = 1; i < argc; ++i) {
+                std::size_t length = std::strlen(argv[i]);
+                absorbWord(length);
+                for (std::size_t j = 0; j < length; ++j)
+                    absorbByte(static_cast<unsigned char>(argv[i][j]));
+            }
+            endSeed();
+            return;
+        }
+        cursor = -1;
         seed = 3905348978240129619LL;
         for (int i = 1; i < argc; i++) {
             std::size_t le = std::strlen(argv[i]);
@@ -815,6 +1130,13 @@ public:
 
     /* Sets seed by given value. */
     void setSeed(long long _seed) {
+        if (version == 2) {
+            beginSeed('I');
+            absorbWord(uint64_t(_seed));
+            endSeed();
+            return;
+        }
+        cursor = -1;
         seed = (unsigned long long) _seed;
         seed = (seed ^ multiplier) & mask;
     }
@@ -838,6 +1160,8 @@ public:
 
     /* Random value in range [0, n-1]. */
     int next(int n) {
+        if (version == 2)
+            return boundV2(n);
         if (n <= 0)
             __testlib_fail("random_t::next(int n): n must be positive");
 
@@ -856,6 +1180,8 @@ public:
 
     /* Random value in range [0, n-1]. */
     unsigned int next(unsigned int n) {
+        if (version == 2)
+            return boundV2(n);
         if (n >= INT_MAX)
             __testlib_fail("random_t::next(unsigned int n): n must be less INT_MAX");
         return (unsigned int) next(int(n));
@@ -863,6 +1189,8 @@ public:
 
     /* Random value in range [0, n-1]. */
     long long next(long long n) {
+        if (version == 2)
+            return boundV2(n);
         if (n <= 0)
             __testlib_fail("random_t::next(long long n): n must be positive");
 
@@ -878,6 +1206,8 @@ public:
 
     /* Random value in range [0, n-1]. */
     unsigned long long next(unsigned long long n) {
+        if (version == 2)
+            return boundV2(n);
         if (n >= (unsigned long long) (__TESTLIB_LONGLONG_MAX))
             __testlib_fail("random_t::next(unsigned long long n): n must be less LONGLONG_MAX");
         return (unsigned long long) next((long long) (n));
@@ -890,6 +1220,8 @@ public:
 
     /* Random value in range [0, n-1]. */
     unsigned long next(unsigned long n) {
+        if (version == 2)
+            return boundV2(n);
         if (n >= (unsigned long) (LONG_MAX))
             __testlib_fail("random_t::next(unsigned long n): n must be less LONG_MAX");
         return (unsigned long) next((unsigned long long) (n));
@@ -897,21 +1229,29 @@ public:
 
     /* Returns random value in range [from,to]. */
     int next(int from, int to) {
+        if (version == 2)
+            return rangeV2(from, to);
         return int(next((long long) to - from + 1) + from);
     }
 
     /* Returns random value in range [from,to]. */
     unsigned int next(unsigned int from, unsigned int to) {
+        if (version == 2)
+            return rangeV2(from, to);
         return (unsigned int) (next((long long) to - from + 1) + from);
     }
 
     /* Returns random value in range [from,to]. */
     long long next(long long from, long long to) {
+        if (version == 2)
+            return rangeV2(from, to);
         return next(to - from + 1) + from;
     }
 
     /* Returns random value in range [from,to]. */
     unsigned long long next(unsigned long long from, unsigned long long to) {
+        if (version == 2)
+            return rangeV2(from, to);
         if (from > to)
             __testlib_fail("random_t::next(unsigned long long from, unsigned long long to): from can't not exceed to");
         return next(to - from + 1) + from;
@@ -919,11 +1259,15 @@ public:
 
     /* Returns random value in range [from,to]. */
     long next(long from, long to) {
+        if (version == 2)
+            return rangeV2(from, to);
         return next(to - from + 1) + from;
     }
 
     /* Returns random value in range [from,to]. */
     unsigned long next(unsigned long from, unsigned long to) {
+        if (version == 2)
+            return rangeV2(from, to);
         if (from > to)
             __testlib_fail("random_t::next(unsigned long from, unsigned long to): from can't not exceed to");
         return next(to - from + 1) + from;
@@ -931,6 +1275,8 @@ public:
 
     /* Random double value in range [0, 1). */
     double next() {
+        if (version == 2)
+            return unitV2();
         long long left = ((long long) (nextBits(26)) << 27);
         long long right = nextBits(27);
         return __testlib_crop((double) (left + right) / (double) (1LL << 53), 0.0, 1.0);
@@ -938,6 +1284,8 @@ public:
 
     /* Random double value in range [0, n). */
     double next(double n) {
+        if (version == 2)
+            return realV2(0.0, n, 0);
         if (n <= 0.0)
             __testlib_fail("random_t::next(double): n should be positive");
         return __testlib_crop(n * next(), 0.0, n);
@@ -945,6 +1293,8 @@ public:
 
     /* Random double value in range [from, to). */
     double next(double from, double to) {
+        if (version == 2)
+            return realV2(from, to, 0);
         if (from >= to)
             __testlib_fail("random_t::next(double from, double to): from should be strictly less than to");
         return next(to - from) + from;
@@ -953,22 +1303,22 @@ public:
     /* Returns random element from container. */
     template<typename Container>
     typename Container::value_type any(const Container &_c) {
-        int _size = int(_c.size());
+        long long _size = version == 2 ? (long long) _c.size() : int(_c.size());
         if (_size <= 0)
             __testlib_fail("random_t::any(const Container& c): c.size() must be positive");
         typename Container::const_iterator _it = _c.begin();
-        std::advance(_it, next(_size));
+        std::advance(_it, version == 2 ? next(_size) : next(int(_size)));
         return *_it;
     }
 
     /* Returns random element from iterator range. */
     template<typename Iter>
     typename Iter::value_type any(const Iter &_begin, const Iter &_end) {
-        int _size = static_cast<int>(std::distance(_begin, _end));
+        long long _size = version == 2 ? (long long) std::distance(_begin, _end) : static_cast<int>(std::distance(_begin, _end));
         if (_size <= 0)
             __testlib_fail("random_t::any(const Iter& begin, const Iter& end): range must have positive length");
         Iter _it = _begin;
-        std::advance(_it, next(_size));
+        std::advance(_it, version == 2 ? next(_size) : next(int(_size)));
         return *_it;
     }
 
@@ -990,6 +1340,8 @@ public:
      * If type < 0, than "max" function replaces with "min".
      */
     int wnext(int n, int type) {
+        if (version == 2)
+            return boundV2(n, type);
         if (n <= 0)
             __testlib_fail("random_t::wnext(int n, int type): n must be positive");
 
@@ -1017,6 +1369,8 @@ public:
 
     /* See wnext(int, int). It uses the same algorithms. */
     long long wnext(long long n, int type) {
+        if (version == 2)
+            return boundV2(n, type);
         if (n <= 0)
             __testlib_fail("random_t::wnext(long long n, int type): n must be positive");
 
@@ -1044,6 +1398,8 @@ public:
 
     /* Returns value in [0, n). See wnext(int, int). It uses the same algorithms. */
     double wnext(double n, int type) {
+        if (version == 2)
+            return realV2(0.0, n, type);
         if (n <= 0)
             __testlib_fail("random_t::wnext(double n, int type): n must be positive");
 
@@ -1076,6 +1432,8 @@ public:
 
     /* See wnext(int, int). It uses the same algorithms. */
     unsigned int wnext(unsigned int n, int type) {
+        if (version == 2)
+            return boundV2(n, type);
         if (n >= INT_MAX)
             __testlib_fail("random_t::wnext(unsigned int n, int type): n must be less INT_MAX");
         return (unsigned int) wnext(int(n), type);
@@ -1083,6 +1441,8 @@ public:
 
     /* See wnext(int, int). It uses the same algorithms. */
     unsigned long long wnext(unsigned long long n, int type) {
+        if (version == 2)
+            return boundV2(n, type);
         if (n >= (unsigned long long) (__TESTLIB_LONGLONG_MAX))
             __testlib_fail("random_t::wnext(unsigned long long n, int type): n must be less LONGLONG_MAX");
 
@@ -1096,6 +1456,8 @@ public:
 
     /* See wnext(int, int). It uses the same algorithms. */
     unsigned long wnext(unsigned long n, int type) {
+        if (version == 2)
+            return boundV2(n, type);
         if (n >= (unsigned long) (LONG_MAX))
             __testlib_fail("random_t::wnext(unsigned long n, int type): n must be less LONG_MAX");
 
@@ -1104,20 +1466,26 @@ public:
 
     /* Returns weighted random value in range [from, to]. */
     int wnext(int from, int to, int type) {
+        if (version == 2)
+            return rangeV2(from, to, type);
         if (from > to)
             __testlib_fail("random_t::wnext(int from, int to, int type): from can't not exceed to");
         return wnext(to - from + 1, type) + from;
     }
 
     /* Returns weighted random value in range [from, to]. */
-    int wnext(unsigned int from, unsigned int to, int type) {
+    unsigned int wnext(unsigned int from, unsigned int to, int type) {
+        if (version == 2)
+            return rangeV2(from, to, type);
         if (from > to)
             __testlib_fail("random_t::wnext(unsigned int from, unsigned int to, int type): from can't not exceed to");
-        return int(wnext(to - from + 1, type) + from);
+        return wnext(to - from + 1, type) + from;
     }
 
     /* Returns weighted random value in range [from, to]. */
     long long wnext(long long from, long long to, int type) {
+        if (version == 2)
+            return rangeV2(from, to, type);
         if (from > to)
             __testlib_fail("random_t::wnext(long long from, long long to, int type): from can't not exceed to");
         return wnext(to - from + 1, type) + from;
@@ -1125,6 +1493,8 @@ public:
 
     /* Returns weighted random value in range [from, to]. */
     unsigned long long wnext(unsigned long long from, unsigned long long to, int type) {
+        if (version == 2)
+            return rangeV2(from, to, type);
         if (from > to)
             __testlib_fail(
                     "random_t::wnext(unsigned long long from, unsigned long long to, int type): from can't not exceed to");
@@ -1133,6 +1503,8 @@ public:
 
     /* Returns weighted random value in range [from, to]. */
     long wnext(long from, long to, int type) {
+        if (version == 2)
+            return rangeV2(from, to, type);
         if (from > to)
             __testlib_fail("random_t::wnext(long from, long to, int type): from can't not exceed to");
         return wnext(to - from + 1, type) + from;
@@ -1140,6 +1512,8 @@ public:
 
     /* Returns weighted random value in range [from, to]. */
     unsigned long wnext(unsigned long from, unsigned long to, int type) {
+        if (version == 2)
+            return rangeV2(from, to, type);
         if (from > to)
             __testlib_fail("random_t::wnext(unsigned long from, unsigned long to, int type): from can't not exceed to");
         return wnext(to - from + 1, type) + from;
@@ -1147,6 +1521,8 @@ public:
 
     /* Returns weighted random double value in range [from, to). */
     double wnext(double from, double to, int type) {
+        if (version == 2)
+            return realV2(from, to, type);
         if (from >= to)
             __testlib_fail("random_t::wnext(double from, double to, int type): from should be strictly less than to");
         return wnext(to - from, type) + from;
@@ -1155,23 +1531,23 @@ public:
     /* Returns weighted random element from container. */
     template<typename Container>
     typename Container::value_type wany(const Container &_c, int _type) {
-        int _size = int(_c.size());
+        long long _size = version == 2 ? (long long) _c.size() : int(_c.size());
         if (_size <= 0)
             __testlib_fail("random_t::wany(const Container& c, int type): c.size() must be positive");
         typename Container::const_iterator _it = _c.begin();
-        std::advance(_it, wnext(_size, _type));
+        std::advance(_it, version == 2 ? wnext(_size, _type) : wnext(int(_size), _type));
         return *_it;
     }
 
     /* Returns weighted random element from iterator range. */
     template<typename Iter>
     typename Iter::value_type wany(const Iter &_begin, const Iter &_end, int _type) {
-        int _size = static_cast<int>(std::distance(_begin, _end));
+        long long _size = version == 2 ? (long long) std::distance(_begin, _end) : static_cast<int>(std::distance(_begin, _end));
         if (_size <= 0)
             __testlib_fail(
                     "random_t::any(const Iter& begin, const Iter& end, int type): range must have positive length");
         Iter _it = _begin;
-        std::advance(_it, wnext(_size, _type));
+        std::advance(_it, version == 2 ? wnext(_size, _type) : wnext(int(_size), _type));
         return *_it;
     }
 
@@ -1182,10 +1558,19 @@ public:
             __testlib_fail("random_t::perm(T size, E first = 0): size must non-negative");
         else if (_size == 0)
             return std::vector<E>();
+        if (version == 2) {
+            checkLast(_first, uint64_t(_size) - 1, std::is_integral<E>());
+            if (uint64_t(_size) > std::vector<E>().max_size())
+                __testlib_fail("random_t::perm: size too large");
+        }
         std::vector<E> _p(_size);
         E _current = _first;
-        for (T _i = 0; _i < _size; _i++)
-            _p[_i] = _current++;
+        for (T _i = 0; _i < _size; _i++) {
+            if (version == 2 && _i == _size - 1)
+                _p[_i] = _current; // The last value may be the largest representable E.
+            else
+                _p[_i] = _current++;
+        }
         if (_size > 1)
             for (T _i = 1; _i < _size; _i++)
                 std::swap(_p[_i], _p[next(_i + 1)]);
@@ -1210,6 +1595,9 @@ public:
 
         if (_size < 0)
             __testlib_fail("random_t::distinct expected size >= 0");
+
+        if (version == 2)
+            return distinctV2(_size, _from, _to);
 
         uint64_t _n = _to - _from + 1;
         if (uint64_t(_size) > _n)
@@ -1249,7 +1637,7 @@ public:
         if (_size > _upper)
             __testlib_fail("random_t::distinct expected size <= upper");
 
-        return distinct(_size, T(0), _upper - 1);
+        return distinct(_size, T(0), T(_upper - 1));
     }
 
     /* Returns random (unsorted) partition which is a representation of sum as a sum of integers not less than min_part. */
@@ -1259,6 +1647,8 @@ public:
             __testlib_fail("random_t::partition: size < 0");
         if (_size == 0 && _sum != 0)
             __testlib_fail("random_t::partition: size == 0 && sum != 0");
+        if (version == 2)
+            return partitionV2(_size, _sum, _min_part);
         if (_min_part * _size > _sum)
             __testlib_fail("random_t::partition: min_part * size > sum");
         if (_size == 0 && _sum == 0)
@@ -1393,13 +1783,13 @@ std::string pattern::next(random_t &rnd) const {
         __testlib_fail("pattern::next(random_t& rnd): can't process character '*' for generation");
 
     if (to > 0) {
-        int count = rnd.next(to - from + 1) + from;
+        int count = random_t::version == 2 ? rnd.next(from, to) : rnd.next(to - from + 1) + from;
         for (int i = 0; i < count; i++)
-            result += chars[rnd.next(int(chars.size()))];
+            result += chars[random_t::version == 2 ? rnd.next(chars.size()) : std::size_t(rnd.next(int(chars.size())))];
     }
 
     if (children.size() > 0) {
-        int child = rnd.next(int(children.size()));
+        std::size_t child = random_t::version == 2 ? rnd.next(children.size()) : std::size_t(rnd.next(int(children.size())));
         result += children[child].next(rnd);
     }
 
@@ -4619,8 +5009,8 @@ static void __testlib_set_testset_and_group(int argc, char* argv[]) {
 }
 
 void registerGen(int argc, char *argv[], int randomGeneratorVersion) {
-    if (randomGeneratorVersion < 0 || randomGeneratorVersion > 1)
-        quitf(_fail, "Random generator version is expected to be 0 or 1.");
+    if (randomGeneratorVersion < 0 || randomGeneratorVersion > 2)
+        quitf(_fail, "Random generator version is expected to be 0, 1 or 2.");
     random_t::version = randomGeneratorVersion;
 
     __testlib_ensuresPreconditions();
@@ -4998,7 +5388,10 @@ template<typename _RandomAccessIter>
 void shuffle(_RandomAccessIter __first, _RandomAccessIter __last) {
     if (__first == __last) return;
     for (_RandomAccessIter __i = __first + 1; __i != __last; ++__i)
-        std::iter_swap(__i, __first + rnd.next(int(__i - __first) + 1));
+        if (random_t::version == 2)
+            std::iter_swap(__i, __first + rnd.next((long long) (__i - __first) + 1));
+        else
+            std::iter_swap(__i, __first + rnd.next(int(__i - __first) + 1));
 }
 
 
