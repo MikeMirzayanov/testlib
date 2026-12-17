@@ -80,13 +80,43 @@ int main(int argc, char* argv[]) {
 
 ### Generator
 
-This generator outputs a random token to the standard output, containing Latin letters or digits. The length of the token will be between 1 and 1000, inclusive. It will use a uniformly distributed random generator. To generate different values, call it with different command-line parameters. It is typical behavior for a testlib generator to set up randseed by command line. See more examples in the package.
+Use `registerGen(argc, argv, 2)` for new generators. Version 2 uses SHAKE256
+inside `testlib.h` and needs no additional libraries. The seed includes the
+bytes and lengths of every argument after the executable name, in order.
+The same arguments reproduce the same stream. A known or easily guessed seed
+still makes the generated test predictable.
+
+For integer `rnd.next(n)`, version 2 produces the same number and advances
+the stream by the same amount for the same positive value of `n`, regardless
+of its integer type. For example, changing `int(100)` to `size_t(100)` leaves
+the sequence unchanged. All positive bounds and inclusive integer intervals
+are supported, including `rnd.next(0ULL, ~0ULL)`. Evaluate draws in a fixed
+order across platforms. C++ does not specify which argument of a function
+is evaluated first. Floating-point functions such as `pow` can also vary.
+
+Keep the original registration call when regenerating old tests. Versions 0
+and 1 retain their original streams, and the two-argument call selects version 0.
+The return type of `wnext(unsigned int, unsigned int, int)` is now
+`unsigned int` in all versions so it can represent the full range. Check
+code relying on the old `int` return type, including `auto`, formatting and
+member function pointers. A `random_t` now stores a larger state. Copying it
+copies the current position and produces an independent generator.
+
+Version 2 samples integer partitions using random separators. With a negative
+minimum, some mathematical partitions can contain parts too large for the
+result type. In that case it redistributes the sum between pairs of parts
+to stay within the type's limits. This fallback does not sample all valid
+partitions uniformly.
+
+This generator prints an integer from 1 to 10 and a random alphanumeric
+string of length 1 to 1000. Change the command-line arguments to change
+the seed.
 
 ```c++
 #include "testlib.h"
 
 int main(int argc, char* argv[]) {
-    registerGen(argc, argv, 1);
+    registerGen(argc, argv, 2);
     println(rnd.next(1, 10)); /* Random number in the range [1,10]. */
     println(rnd.next("[a-zA-Z0-9]{1,1000}")); /* Random word of length [1,1000]. */
 }
@@ -98,7 +128,7 @@ This generator outputs a random permutation; the size is equal to the first comm
 #include "testlib.h"
 
 int main(int argc, char* argv[]) {
-    registerGen(argc, argv, 1);
+    registerGen(argc, argv, 2);
     
     int n = opt<int>(1);
     println(n);
