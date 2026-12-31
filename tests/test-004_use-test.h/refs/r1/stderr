@@ -19,6 +19,23 @@ FAIL Token parameter [name=n] equals to "abacab", doesn't correspond to pattern 
 FAIL Token parameter [name=n] equals to "abacabaa", doesn't correspond to pattern "a|test|abacaba|ok|abac" (based on )
 FAIL Token parameter [name=n] equals to "abacaba!", doesn't correspond to pattern "a|test|abacaba|ok|abac" (based on )
 FAIL Integer element a[4] equals to 4, violates the range [1, 3] (based on )
+wrong output format Unexpected token "Ali"
+wrong output format Unexpected token "Alice!"
+wrong output format Unexpected token "xAlice"
+wrong output format Unexpected end of file - token expected
+wrong output format Unexpected token "mAybe"
+wrong output format Unexpected end of file - token expected
+wrong output format Unexpected end of file - token expected
+FAIL Unexpected token "Ali" (based on )
+FAIL Unexpected token "Alice!" (based on )
+FAIL Unexpected token "xAlice" (based on )
+FAIL Unexpected end of file - token expected (based on )
+FAIL Unexpected token "mAybe" (based on )
+FAIL Unexpected end of file - token expected (based on )
+FAIL Unexpected end of file - token expected ()
+FAIL readOptionCi requires at least one option
+wrong output format Unexpected white-space - token expected
+wrong output format Unexpected end of file - token expected
 wrong output format Output file not found: "test-004-missing.tmp"
 FAIL Answer file not found: "test-004-missing.tmp"
 FAIL testCase expected fit in [1,1073741823], but -1 doesn't

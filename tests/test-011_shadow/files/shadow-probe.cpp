@@ -74,6 +74,7 @@ int main(int argc, char *argv[]) {
     (void)inf.readInt(1, 10, "n"); (void)inf.readLong(1LL, 10LL, "m"); (void)inf.readUnsignedLong(1ULL, 2ULL);
     (void)inf.readDouble(0.0, 1.0); (void)inf.readStrictDouble(0.0, 1.0, 1, 2);
     (void)inf.readWord("[a-z]+", "w"); (void)inf.readLine(pattern("[a-z]*"), "l"); (void)inf.readString();
+    (void)inf.readOptionCi(str); (void)inf.readOptionCi("Alice", str, "Draw");
     (void)inf.readChar('x');
     inf.readSpace();
     inf.readEoln();

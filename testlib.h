@@ -2152,6 +2152,21 @@ struct InStream {
     void readTokenTo(std::string &result, const std::string &ptrn, const std::string &variableName = "");
 
     /*
+     * Reads one token and returns the first matching literal option as spelled by the caller.
+     * Compares the entire token ignoring ASCII case. At least one option is required.
+     * A missing or invalid token gives _pe on ouf and _fail on ans.
+     */
+#if __cplusplus >= 201103L || (defined(_MSC_VER) && _MSC_VER >= 1800)
+    template<typename... Args>
+    std::string readOptionCi(const std::string &_first, const Args &..._rest);
+#endif
+
+    std::string readOptionCi(const std::vector<std::string> &options);
+
+    /* Equivalent to readOptionCi("YES", "NO") == "YES". */
+    bool readYesNoCi();
+
+    /*
      * Reads new long long value. Ignores white-spaces into the non-strict mode
      * (strict mode is used in validators usually).
      */
@@ -3582,6 +3597,37 @@ void InStream::readTokenTo(std::string &result, const pattern &p, const std::str
 
 void InStream::readTokenTo(std::string &result, const std::string &ptrn, const std::string &variableName) {
     return readWordTo(result, ptrn, variableName);
+}
+
+#if __cplusplus >= 201103L || (defined(_MSC_VER) && _MSC_VER >= 1800)
+template<typename... Args>
+std::string InStream::readOptionCi(const std::string &_first, const Args &..._rest) {
+    return readOptionCi(std::vector<std::string>{_first, _rest...});
+}
+#endif
+
+std::string InStream::readOptionCi(const std::vector<std::string> &options) {
+    if (options.empty())
+        quit(_fail, "readOptionCi requires at least one option");
+
+    // Missing output is a presentation error even with ENABLE_UNEXPECTED_EOF.
+    if (reader == NULL || (mode == _output && (strict ? eof() : seekEof())))
+        quit(_pe, "Unexpected end of file - token expected");
+
+    readTokenTo(_tmpReadToken);
+    const std::string token = upperCase(_tmpReadToken);
+    for (size_t i = 0; i < options.size(); i++)
+        if (options[i].size() == token.size() && upperCase(options[i]) == token)
+            return options[i];
+
+    quitf(_pe, "Unexpected token \"%s\"", __testlib_part(_tmpReadToken).c_str());
+}
+
+bool InStream::readYesNoCi() {
+    std::vector<std::string> options(2);
+    options[0] = "YES";
+    options[1] = "NO";
+    return readOptionCi(options) == "YES";
 }
 
 #ifdef __GNUC__
