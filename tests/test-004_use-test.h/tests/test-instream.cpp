@@ -34,6 +34,55 @@ TEST(instream) {
         }
     }
     {
+        InStream s(inf, " \taLiCe yEs nO");
+        s.mode = _output;
+        ensure(s.readOptionCi("Alice", "Bob", "Draw") == "Alice");
+        s.readSpace();
+        ensure(s.readYesNoCi());
+        ensure(!s.readYesNoCi());
+        ensure(s.eof());
+    }
+    {
+        InStream s(inf, "bOB a|B dRaW \xE0x");
+        s.mode = _answer;
+        ensure(s.readOptionCi("Alice", string("Bob"), "Draw") == "Bob");
+        ensure(s.readOptionCi("A|b") == "A|b");
+        const vector<string> options = {"Draw", "DRAW", "\xC0X", "\xE0X"};
+        ensure(s.readOptionCi(options) == "Draw");
+        ensure(s.readOptionCi(options) == "\xE0X");
+        ensure(s.eof());
+    }
+    for (TMode mode : {_output, _answer}) {
+        int code = mode == _output ? 2 : 3;
+        for (const char *text : {"Ali", "Alice!", "xAlice", ""}) {
+            InStream s(inf, text);
+            s.mode = mode;
+            ensure_exit(code, [&]() { s.readOptionCi("Alice", "Bob"); });
+        }
+        for (const char *text : {"mAybe", " \t\n"}) {
+            InStream s(inf, text);
+            s.mode = mode;
+            ensure_exit(code, [&]() { s.readYesNoCi(); });
+        }
+        InStream unopened;
+        unopened.mode = mode;
+        ensure_exit(code, [&]() { unopened.readYesNoCi(); });
+    }
+    {
+        InStream s(inf, " YES");
+        s.mode = _output;
+        ensure_exit(3, [&]() { s.readOptionCi(vector<string>()); });
+        ensure(s.curChar() == ' ');
+        s.strict = true;
+        ensure_exit(2, [&]() { s.readYesNoCi(); });
+    }
+    {
+        InStream s(inf, "");
+        s.mode = _output;
+        s.strict = true;
+        ensure_exit(2, [&]() { s.readOptionCi("Alice"); });
+    }
+    {
         InStream s(inf, "\xEF\xBB\xBF" "content");
         s.skipBom();
         ensure(s.readWord() == "content");
